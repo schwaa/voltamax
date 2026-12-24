@@ -1,0 +1,26 @@
+{
+  "version": 6,
+  "configurePresets": [
+    {
+      "name": "volta",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/volta",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_CXX_COMPILER": "/usr/bin/g++-13",
+        "CMAKE_CUDA_HOST_COMPILER": "/usr/bin/g++-13",
+        "CMAKE_CUDA_COMPILER": "/usr/local/cuda-12.9/bin/nvcc",
+        "CUDAToolkit_ROOT": "/usr/local/cuda-12.9"
+      },
+      "environment": {
+        "TMPDIR": "${sourceDir}/build/tmp"
+      }
+    }
+  ],
+  "buildPresets": [
+    { "name": "volta", "configurePreset": "volta" }
+  ],
+  "testPresets": [
+    { "name": "volta", "configurePreset": "volta", "output": { "outputOnFailure": true } }
+  ]
+}

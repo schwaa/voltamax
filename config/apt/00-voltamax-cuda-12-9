@@ -1,0 +1,19 @@
+Explanation: Keep shared toolkit configuration packages on the 12.9 series.
+Package: cuda-toolkit-config-common cuda-toolkit-12-config-common cuda-toolkit-12-9-config-common
+Pin: version 12.9.*
+Pin-Priority: 700
+
+Explanation: Allow the CUDA 12.9 toolkit and its release-specific components.
+Package: /-12-9$/ cuda-keyring
+Pin: origin developer.download.nvidia.com
+Pin-Priority: 700
+
+Explanation: Block rolling CUDA metapackages and other toolkit branches.
+Package: cuda cuda-* gds-tools* libcublas* libcufft* libcufile* libcurand* libcusolver* libcusparse* libnpp* libnvfatbin* libnvjitlink* libnvjpeg* nvidia-cuda-toolkit* nvidia-gds*
+Pin: version *
+Pin-Priority: -1
+
+Explanation: Keep the Ubuntu NVIDIA driver separate from the CUDA repository.
+Package: nvidia-* libnvidia-* xserver-xorg-video-nvidia* linux-*nvidia*
+Pin: origin developer.download.nvidia.com
+Pin-Priority: -1
