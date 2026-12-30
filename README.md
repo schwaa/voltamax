@@ -8,7 +8,7 @@ The [Hugging Face release](https://huggingface.co/zWarhammer/Muse-Glimmer-1.5-30
 
 ## Build and install
 
-Reference host: Ubuntu 24.04 amd64, one NVIDIA Tesla V100S with 32 GiB VRAM, roughly 64 GB host RAM, GCC 13, CUDA 12.9.2, and a working Volta-capable NVIDIA driver (580.196.07 on the reference host). Start with at least 215 GiB free on a fast local disk. Keep the checkout in place while systemd uses it.
+Reference host: Ubuntu 24.04 amd64, one NVIDIA Tesla V100S with 32 GiB VRAM, roughly 64 GB host RAM, GCC 13, CUDA 12.9.2, and a working Volta-capable NVIDIA driver (580.196.07 on the reference host). Start with at least **40 GiB free** on a fast local disk for the 27.6 GiB model package and staging/build files. Installing CUDA also needs space at `/usr/local/cuda-12.9`. Keep the checkout in place while systemd uses it.
 
 ```sh
 bash scripts/install-ubuntu-24.04.sh --check
@@ -19,9 +19,13 @@ bash scripts/prepare-production.sh
 bash scripts/service-production.sh install
 ```
 
-The prerequisites installer leaves the driver untouched. Read the [CUDA 12.9.2 EULA](https://docs.nvidia.com/cuda/archive/12.9.2/eula/index.html) and [third-party notices](NOTICES.md) before downloading. Staging builds the pinned SM70 runtime, downloads and verifies the pinned source and draft GGUFs, and derives the exact mixed Q6_K/Q8_0 target with a separately pinned CPU-only quantizer. If the mixed model is already staged, it verifies and reuses it. `--jobs N` limits compiler parallelism; `--runtime-only` skips all model work. There is no network or model download at service startup.
+The prerequisites installer leaves the driver untouched. Read the [CUDA 12.9.2 EULA](https://docs.nvidia.com/cuda/archive/12.9.2/eula/index.html) and [third-party notices](NOTICES.md) before downloading. Staging builds the pinned SM70 runtime, then downloads and checks the published mixed Q6_K/Q8_0 target, drafter, and projector against pinned SHA-256 digests. The service uses the target and drafter; the projector is included in the package but is not used by this text service. Staging verifies and reuses files already in the checkout's `models/` tree, including a target derived by v0.1.0, and resumes partial downloads. A checksum mismatch fails staging rather than overwriting the file. `--jobs N` limits compiler parallelism; `--runtime-only` skips all model work. There is no network or model download at service startup.
 
 The service installer refuses to replace an unmanaged unit with the same name. If migrating an older VoltaMax installation, remove its unit using that checkout's uninstaller first.
+
+### Optional: reproduce the local quantization
+
+In a fresh checkout with at least **215 GiB free**, run `bash scripts/prepare-production.sh --quantize-local` instead of the default staging command. This downloads the pinned BF16 source and drafter, builds the pinned CPU-only quantizer, and checks that the derived target matches the published SHA-256. See the [recipe and provenance](https://huggingface.co/zWarhammer/Muse-Glimmer-1.5-30B-VoltaMax-GGUF/blob/6f641d2a06e2f0bec9ddff30009518a5d555b55c/QUANTIZATION.md). This is not required for normal installation.
 
 ## Serve and operate
 

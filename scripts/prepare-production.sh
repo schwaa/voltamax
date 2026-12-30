@@ -3,19 +3,22 @@ set -euo pipefail
 export LC_ALL=C
 
 usage() {
-    printf '%s\n' 'Usage: bash scripts/prepare-production.sh [--runtime-only] [--jobs N]' \
-        'Builds the pinned production runtime and stages verified Glimmer weights.' \
+    printf '%s\n' 'Usage: bash scripts/prepare-production.sh [--runtime-only | --quantize-local] [--jobs N]' \
+        'Builds the pinned runtime and stages the verified prequantized model package.' \
         '--runtime-only builds just llama-server; no model access or CPU quantizer build.' \
+        '--quantize-local uses the pinned BF16 source and CPU quantizer instead.' \
         '--jobs N sets build parallelism (default: 8). Never starts a server or uses the GPU.'
 }
 
 die() { printf '%s\n' "$*" >&2; exit 1; }
 
 runtime_only=0
+quantize_local=0
 jobs=8
 while (( $# )); do
     case $1 in
         --runtime-only) runtime_only=1; shift ;;
+        --quantize-local) quantize_local=1; shift ;;
         --jobs) [[ ${2:-} =~ ^[1-9][0-9]*$ ]] || die '--jobs requires a positive integer.'
                 jobs=$2; shift 2 ;;
         --help|-h) usage; exit 0 ;;
@@ -23,6 +26,7 @@ while (( $# )); do
     esac
 done
 
+(( ! runtime_only || ! quantize_local )) || die '--runtime-only and --quantize-local are mutually exclusive.'
 (( EUID != 0 )) || die 'Run production staging as your ordinary user, without sudo.'
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 cd -- "$root"
@@ -98,6 +102,9 @@ cmake --build "$bwe_output" --target llama-server --parallel "$jobs"
 printf 'Production runtime: %s\n' "$bwe_output/bin/llama-server"
 if (( runtime_only )); then
     exit 0
+fi
+if (( ! quantize_local )); then
+    exec python3 -B -m voltamax.release_models
 fi
 
 mixed=q6-q8-v1

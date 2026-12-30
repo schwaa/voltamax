@@ -64,7 +64,7 @@ def _download(spec, path, metadata, partial, offset):
     partial.unlink()
 
 
-def _fetch(entries, verify_only, ai):
+def _fetch(entries, verify_only, ai, *, reserve=RESERVE):
     _, first_path, first_metadata = entries[0]
     folder = first_path.parents[len(Path(first_metadata['filename']).parts) - 1]
     _check_storage(folder, ai)
@@ -85,13 +85,14 @@ def _fetch(entries, verify_only, ai):
                 raise ValueError(f'{partial}: larger than the pinned artifact')
             pending.append((spec, path, metadata, partial, offset))
         needed = sum(metadata['bytes'] - offset for _, _, metadata, _, offset in pending)
-        if shutil.disk_usage(folder).free < needed + RESERVE:
-            raise ValueError(f'Download needs {needed} more bytes plus the 100 GiB reserve')
+        if pending and shutil.disk_usage(folder).free < needed + reserve:
+            headroom = f' plus the {reserve // 2**30} GiB reserve' if reserve else ''
+            raise ValueError(f'Download needs {needed} more bytes{headroom}')
         for spec, path, metadata, partial, offset in pending:
             path.parent.mkdir(parents=True, exist_ok=True)
             _download(spec, path, metadata, partial, offset)
-        if shutil.disk_usage(folder).free < RESERVE:
-            raise ValueError('Free storage has fallen below the 100 GiB reserve')
+        if reserve and shutil.disk_usage(folder).free < reserve:
+            raise ValueError(f'Free storage has fallen below the {reserve // 2**30} GiB reserve')
 
 
 def main():
