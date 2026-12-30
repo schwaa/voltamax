@@ -1,0 +1,568 @@
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+index 20d6ce0..c50f28a 100644
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -6,6 +6,7 @@
+ #include "llama-memory.h"
+ #include "llama-mmap.h"
+ #include "llama-model.h"
++#include "llama-moe-host-cache.h"
+ 
+ #include "ggml.h"
+ #include "ggml-cpp.h"
+@@ -15,6 +16,7 @@
+ #include <array>
+ #include <atomic>
+ #include <cerrno>
++#include <charconv>
+ #include <cmath>
+ #include <condition_variable>
+ #include <cstdio>
+@@ -541,6 +543,7 @@ struct moe_cache_reader {
+     static constexpr int32_t n_threads = 8;
+     static constexpr size_t  slot_size = 2ull*1024*1024; // per read
+     static constexpr int32_t n_slots   = 4*n_threads;    // per device, so that the reads run ahead of the uploads
++    static constexpr size_t host_block_size = 512*1024;
+ 
+ #ifdef _WIN32
+     using native_file = HANDLE; // opened for overlapped I/O, so that the reads of the threads run concurrently
+@@ -569,6 +572,7 @@ struct moe_cache_reader {
+         const uint8_t * src;
+         size_t          skew;   // of src in buf
+         size_t          n;      // bytes uploaded
++        size_t          file_index = 0;
+     };
+ 
+     struct slot {
+@@ -587,6 +591,8 @@ struct moe_cache_reader {
+     std::unordered_map<ggml_backend_t, stage> stages;
+     bool   ok    = true; // false after a failed read, then the uploads read through mmap
+     size_t bytes = 0;    // read with direct I/O
++    std::unique_ptr<llama_moe_host_cache> host;
++    std::vector<std::vector<int32_t>> last_routes;
+ 
+     // the workers read pieces[n_taken, n_ready), the calling thread uploads them in order
+     std::vector<std::thread> workers;
+@@ -599,8 +605,26 @@ struct moe_cache_reader {
+     size_t n_taken = 0;
+     bool   stop    = false;
+ 
++    static size_t option(const char * name, size_t max) {
++        size_t value = 0;
++        if (const char * env = getenv(name); env && *env) {
++            const char * end = env + std::strlen(env);
++            const auto parsed = std::from_chars(env, end, value);
++            if (parsed.ec != std::errc{} || parsed.ptr != end || value > max) {
++                throw std::runtime_error(std::string(name) + " must be an integer from 0 through " + std::to_string(max));
++            }
++        }
++        return value;
++    }
++
+     moe_cache_reader(const llama_model & model, const std::vector<ggml_backend_t> & backends) {
+ #if defined(__linux__) || defined(_WIN32) || defined(__APPLE__)
++        constexpr size_t mib = 1024*1024;
++        const size_t host_mib = option("VOLTAMAX_E002_HOST_MIB", std::min<size_t>(40960, SIZE_MAX/mib));
++        const bool prefetch = option("VOLTAMAX_E002_PREFETCH", 1) != 0;
++        if (prefetch && host_mib == 0) {
++            throw std::runtime_error("VOLTAMAX_E002_PREFETCH requires VOLTAMAX_E002_HOST_MIB > 0");
++        }
+         size_t align_max = 1;
+         for (const auto & m : model.get_mappings()) {
+ #if defined(__APPLE__)
+@@ -659,6 +683,20 @@ struct moe_cache_reader {
+                 st.slots.push_back({ base + i*slot_size, ggml_backend_event_new(dev), false });
+             }
+         }
++        if (host_mib != 0 && !stages.empty()) {
++            const size_t block = std::max(host_block_size, align_max);
++            if (host_mib*mib < block) {
++                throw std::runtime_error("VOLTAMAX_E002_HOST_MIB is smaller than the expert reader's direct I/O block");
++            }
++            host = std::make_unique<llama_moe_host_cache>(host_mib*mib, block);
++            if (prefetch) {
++                host->start_prefetch([this](auto id, auto * buf, size_t size, size_t valid) {
++                    return read_host_range(id, buf, size, valid);
++                });
++            }
++            LLAMA_LOG_INFO("llama_moe_cache: E002 host cache: capacity_bytes=%zu block_bytes=%zu prefetch_depth=%zu\n",
++                    host->capacity, host->block_size, prefetch ? llama_moe_host_cache::prefetch_depth : 0);
++        }
+         for (int32_t i = 0; i < n_threads; ++i) {
+             workers.emplace_back([this] { worker(); });
+         }
+@@ -680,6 +718,16 @@ struct moe_cache_reader {
+         for (auto & t : workers) {
+             t.join();
+         }
++        if (host) {
++            host->stop_prefetch();
++            const auto st = host->stats();
++            LLAMA_LOG_INFO("llama_moe_cache: E002 host: hit_blocks=%zu miss_blocks=%zu resident_bytes=%zu capacity_bytes=%zu block_bytes=%zu demand_reads=%zu demand_read_bytes=%zu\n",
++                    st.hit_blocks, st.miss_blocks, st.resident_bytes, host->capacity, host->block_size, st.demand_reads, st.demand_read_bytes);
++            LLAMA_LOG_INFO("llama_moe_cache: E002 prefetch: queued=%zu canceled=%zu reads=%zu read_bytes=%zu failed=%zu ready_hits=%zu ready_bytes=%zu late_hits=%zu late_bytes=%zu unused_evicted=%zu unused_resident=%zu\n",
++                    st.prefetch_queued, st.prefetch_canceled, st.prefetch_reads, st.prefetch_read_bytes, st.prefetch_failed,
++                    st.prefetch_ready_hits, st.prefetch_ready_bytes, st.prefetch_late_hits, st.prefetch_late_bytes,
++                    st.prefetch_unused_evicted, st.prefetch_unused_resident);
++        }
+         // the backends may already be freed, the events belong to the devices
+         for (auto & [backend, st] : stages) {
+             for (slot & s : st.slots) {
+@@ -699,8 +747,10 @@ struct moe_cache_reader {
+     }
+ 
+     const file * find(const uint8_t * p, size_t size) const {
++        const uintptr_t addr = reinterpret_cast<uintptr_t>(p);
+         for (const file & f : files) {
+-            if (p >= f.addr && p + size <= f.addr + f.size) {
++            const uintptr_t base = reinterpret_cast<uintptr_t>(f.addr);
++            if (addr >= base && addr - base <= f.size && size <= f.size - (addr - base)) {
+                 return &f;
+             }
+         }
+@@ -708,7 +758,7 @@ struct moe_cache_reader {
+     }
+ 
+     // a short read continues at an aligned offset
+-    static bool read_piece(const piece & p) {
++    static bool read_piece(const piece & p, size_t * bytes_read = nullptr) {
+ #if defined(__linux__) || defined(_WIN32) || defined(__APPLE__)
+         size_t done = 0;
+         while (done < p.n_need) {
+@@ -737,6 +787,9 @@ struct moe_cache_reader {
+                 return false;
+             }
+ #endif
++            if (bytes_read) {
++                *bytes_read += (size_t) n;
++            }
+             if (done + (size_t) n >= p.n_need) {
+                 break;
+             }
+@@ -749,10 +802,32 @@ struct moe_cache_reader {
+         return true;
+ #else
+         GGML_UNUSED(p);
++        GGML_UNUSED(bytes_read);
+         return false;
+ #endif
+     }
+ 
++    llama_moe_host_cache::io_result read_host_range(llama_moe_host_cache::key id, uint8_t * dst, size_t size, size_t valid) const {
++        const file & f = files[id.file];
++        const piece block { f.fd, id.index*host->block_size, size, valid, f.align, dst, nullptr, 0, nullptr, 0, 0 };
++        size_t read = 0;
++        const bool success = read_piece(block, &read);
++        return { success, read };
++    }
++
++    void hint(llama_moe_host_cache::batch & batch, const uint8_t * src, size_t size) {
++        const file * f = find(src, size);
++        if (f == nullptr) {
++            return;
++        }
++        const size_t offset = reinterpret_cast<uintptr_t>(src) - reinterpret_cast<uintptr_t>(f->addr);
++        const size_t block = host->block_size;
++        const size_t end = (offset + size - 1)/block;
++        for (size_t i = offset/block; i <= end && !batch.full(); ++i) {
++            host->hint(batch, { { (size_t) (f - files.data()), i }, std::min(block, f->size - i*block) });
++        }
++    }
++
+     void worker() {
+         std::unique_lock<std::mutex> lock(mutex);
+         for (;;) {
+@@ -763,9 +838,12 @@ struct moe_cache_reader {
+             const size_t i = n_taken++;
+             const piece p = pieces[i];
+             lock.unlock();
+-            const bool res = read_piece(p);
++            const auto result = host ? host->read({ p.file_index, p.offs/host->block_size }, p.buf, p.size, p.n_need, p.skew, p.n,
++                    [this](auto id, auto * buf, size_t size, size_t valid) { return read_host_range(id, buf, size, valid); })
++                : llama_moe_host_cache::io_result { read_piece(p), 0 };
+             lock.lock();
+-            state[i] = res ? 1 : 2;
++            bytes += result.bytes;
++            state[i] = result.ok ? 1 : 2;
+             cv_done.notify_all();
+         }
+     }
+@@ -780,6 +858,9 @@ struct moe_cache_reader {
+             return;
+         }
+         stage & st = it->second;
++        if (host && host->prefetch_enabled()) {
++            host->cancel_prefetch();
++        }
+ 
+         // the workers are idle between uploads
+         pieces.clear();
+@@ -789,13 +870,14 @@ struct moe_cache_reader {
+                 ggml_backend_tensor_set_async(backend, r.dst, r.src, r.offs, r.size);
+                 continue;
+             }
++            const size_t align = host ? host->block_size : f->align;
+             for (size_t done = 0; done < r.size; ) {
+-                const size_t offs   = (r.src - f->addr) + done;
+-                const size_t skew   = offs & (f->align - 1);
++                const size_t offs   = reinterpret_cast<uintptr_t>(r.src) - reinterpret_cast<uintptr_t>(f->addr) + done;
++                const size_t skew   = offs & (align - 1);
+                 const size_t n      = std::min(r.size - done, slot_size - skew);
+-                const size_t n_read = GGML_PAD(skew + n, f->align);
++                const size_t n_read = GGML_PAD(skew + n, align);
+                 const size_t start  = offs - skew;
+-                pieces.push_back({ f->fd, start, n_read, std::min(n_read, f->size - start), f->align, nullptr, r.dst, r.offs + done, r.src + done, skew, n });
++                pieces.push_back({ f->fd, start, n_read, std::min(n_read, f->size - start), f->align, nullptr, r.dst, r.offs + done, r.src + done, skew, n, (size_t) (f - files.data()) });
+                 done += n;
+             }
+         }
+@@ -843,7 +925,9 @@ struct moe_cache_reader {
+                     ggml_backend_event_record(s.event, backend);
+                 }
+                 s.busy = true;
+-                bytes += p.n;
++                if (!host) {
++                    bytes += p.n;
++                }
+             } else {
+                 ggml_backend_tensor_set_async(backend, p.dst, p.src, p.dst_offs, p.n);
+             }
+@@ -2573,6 +2657,49 @@ struct llama_moe_cache::impl {
+         // the next copy synchronizes the backend before it changes the slot map again
+         ggml_backend_tensor_set_async(backend, dst, l.slot_map->data, 0, ggml_nbytes(l.slot_map));
+ 
++        if (reader && reader->ok && reader->host && reader->host->prefetch_enabled()) {
++            auto & routes = reader->last_routes;
++            if (routes.empty()) {
++                routes.resize(layers.size());
++            }
++            llama_moe_host_cache::batch next;
++            if (n_tokens == 1) {
++                routes[il] = ids;
++                for (size_t i = il + 1; i < layers.size(); ++i) {
++                    const layer & target = layers[i];
++                    if (target.ig < 0 || target.experts.empty()) {
++                        continue;
++                    }
++                    const group & dst_group = groups[target.ig];
++                    if (!dst_group.host || reader->stages.count(devices[dst_group.id].backend) == 0) {
++                        continue;
++                    }
++                    const auto * slots = (const int32_t *) target.slot_map->data;
++                    for (int32_t expert : routes[i]) {
++                        if (expert < 0 || expert >= target.slot_map->ne[1] || (slots[expert] >= 0 && slots[expert] < dst_group.n_slots)) {
++                            continue;
++                        }
++                        for (const ggml_tensor * w : target.experts) {
++                            if (!pins.has(w)) {
++                                const size_t size = w->nb[2];
++                                reader->hint(next, (const uint8_t *) w->data + expert*size, size);
++                            }
++                            if (next.full()) {
++                                break;
++                            }
++                        }
++                        if (next.full()) {
++                            break;
++                        }
++                    }
++                    break;
++                }
++            } else {
++                routes[il].clear();
++            }
++            reader->host->submit(next);
++        }
++
+         return true;
+     }
+ 
+diff --git a/src/llama-moe-host-cache.h b/src/llama-moe-host-cache.h
+new file mode 100644
+--- /dev/null
++++ b/src/llama-moe-host-cache.h
+@@ -0,0 +1,284 @@
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <condition_variable>
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++#include <iterator>
++#include <list>
++#include <memory>
++#include <mutex>
++#include <optional>
++#include <thread>
++#include <unordered_map>
++#include <utility>
++
++#if defined(__linux__)
++#include <pthread.h>
++#endif
++
++class llama_moe_host_cache {
++public:
++    static constexpr size_t prefetch_depth = 32;
++
++    struct key {
++        size_t file;
++        size_t index;
++
++        bool operator==(const key & other) const {
++            return file == other.file && index == other.index;
++        }
++    };
++
++    struct request {
++        key block;
++        size_t valid;
++    };
++
++    struct batch {
++        std::array<request, prefetch_depth> requests;
++        size_t size = 0;
++
++        bool full() const { return size == requests.size(); }
++    };
++
++    struct io_result {
++        bool ok;
++        size_t bytes;
++    };
++
++    struct counters {
++        size_t hit_blocks = 0;
++        size_t miss_blocks = 0;
++        size_t resident_bytes = 0;
++        size_t demand_reads = 0;
++        size_t demand_read_bytes = 0;
++        size_t prefetch_queued = 0;
++        size_t prefetch_canceled = 0;
++        size_t prefetch_reads = 0;
++        size_t prefetch_read_bytes = 0;
++        size_t prefetch_failed = 0;
++        size_t prefetch_ready_hits = 0;
++        size_t prefetch_ready_bytes = 0;
++        size_t prefetch_late_hits = 0;
++        size_t prefetch_late_bytes = 0;
++        size_t prefetch_unused_evicted = 0;
++        size_t prefetch_unused_resident = 0;
++    };
++
++    llama_moe_host_cache(size_t capacity, size_t block_size) : block_size(block_size), capacity(capacity) {}
++
++    ~llama_moe_host_cache() { stop_prefetch(); }
++
++    const size_t block_size;
++    const size_t capacity;
++
++    template<typename Fetch>
++    io_result read(key start, uint8_t * dst, size_t size, size_t valid, size_t skew, size_t payload, const Fetch & fetch) {
++        io_result result { true, 0 };
++        auto read_run = [&](size_t first, size_t end) {
++            if (first == end) {
++                return true;
++            }
++            const auto io = fetch(key { start.file, start.index + first/block_size }, dst + first, end - first, std::min(end, valid) - first);
++            result.bytes += io.bytes;
++            std::lock_guard<std::mutex> guard(mutex);
++            totals.demand_reads++;
++            totals.demand_read_bytes += io.bytes;
++            if (io.ok) {
++                for (size_t pos = first; pos < end; pos += block_size) {
++                    store({ start.file, start.index + pos/block_size }, dst + pos, std::min(block_size, valid - pos), false);
++                }
++            }
++            return io.ok;
++        };
++
++        size_t first = 0;
++        for (size_t pos = 0; pos < size; pos += block_size) {
++            const size_t useful = std::min(pos + block_size, skew + payload) - std::max(pos, skew);
++            if (copy({ start.file, start.index + pos/block_size }, dst + pos, std::min(block_size, valid - pos), useful)) {
++                if (!read_run(first, pos)) {
++                    return { false, result.bytes };
++                }
++                first = pos + block_size;
++            }
++        }
++        result.ok = read_run(first, size);
++        return result;
++    }
++
++    template<typename Fetch>
++    void start_prefetch(Fetch fetch) {
++        auto scratch = std::unique_ptr<uint8_t[]>(new uint8_t[2*block_size - 1]);
++        prefetcher = std::thread([this, fetch = std::move(fetch), scratch = std::move(scratch)] {
++#if defined(__linux__)
++            pthread_setname_np(pthread_self(), "e002-prefetch");
++#endif
++            const auto skew = reinterpret_cast<uintptr_t>(scratch.get()) % block_size;
++            uint8_t * dst = scratch.get() + (block_size - skew) % block_size;
++            std::unique_lock<std::mutex> lock(mutex);
++            while (!stop) {
++                cv.wait(lock, [&] { return stop || pending_next < pending_size; });
++                if (stop) {
++                    break;
++                }
++                const request req = pending[pending_next++];
++                if (index.find(req.block) != index.end()) {
++                    continue;
++                }
++                active = req.block;
++                lock.unlock();
++                const auto io = fetch(req.block, dst, block_size, req.valid);
++                lock.lock();
++                totals.prefetch_reads++;
++                totals.prefetch_read_bytes += io.bytes;
++                if (io.ok) {
++                    store(req.block, dst, req.valid, true);
++                } else {
++                    totals.prefetch_failed++;
++                }
++                active.reset();
++                cv.notify_all();
++            }
++        });
++    }
++
++    bool prefetch_enabled() const { return prefetcher.joinable(); }
++
++    void hint(batch & out, request req) {
++        if (out.full()) {
++            return;
++        }
++        const auto end = out.requests.begin() + out.size;
++        if (std::find_if(out.requests.begin(), end, [&](const request & r) { return r.block == req.block; }) != end) {
++            return;
++        }
++        std::lock_guard<std::mutex> guard(mutex);
++        if (!(active && *active == req.block) && index.find(req.block) == index.end()) {
++            out.requests[out.size++] = req;
++        }
++    }
++
++    void submit(const batch & next) {
++        std::lock_guard<std::mutex> guard(mutex);
++        clear_pending();
++        for (size_t i = 0; i < next.size && pending_size + active.has_value() < prefetch_depth; ++i) {
++            const request req = next.requests[i];
++            if (!(active && *active == req.block) && index.find(req.block) == index.end()) {
++                pending[pending_size++] = req;
++            }
++        }
++        totals.prefetch_queued += pending_size;
++        cv.notify_all();
++    }
++
++    void cancel_prefetch() {
++        std::lock_guard<std::mutex> guard(mutex);
++        clear_pending();
++    }
++
++    void stop_prefetch() {
++        if (!prefetcher.joinable()) {
++            return;
++        }
++        {
++            std::lock_guard<std::mutex> guard(mutex);
++            clear_pending();
++            stop = true;
++        }
++        cv.notify_all();
++        prefetcher.join();
++    }
++
++    counters stats() const {
++        std::lock_guard<std::mutex> guard(mutex);
++        auto out = totals;
++        out.resident_bytes = lru.size()*block_size;
++        return out;
++    }
++
++private:
++    struct hash {
++        size_t operator()(const key & k) const {
++            return k.index ^ (k.file*0x9e3779b9u);
++        }
++    };
++
++    struct entry {
++        key block;
++        std::unique_ptr<uint8_t[]> bytes;
++        bool prefetched;
++    };
++
++    bool copy(key block, uint8_t * dst, size_t valid, size_t useful) {
++        std::unique_lock<std::mutex> lock(mutex);
++        const bool late = active && *active == block;
++        if (late) {
++            cv.wait(lock, [&] { return !active || !(*active == block); });
++        }
++        auto it = index.find(block);
++        if (it == index.end()) {
++            totals.miss_blocks++;
++            return false;
++        }
++        auto pos = it->second;
++        std::memcpy(dst, pos->bytes.get(), valid);
++        lru.splice(lru.begin(), lru, pos);
++        totals.hit_blocks++;
++        if (pos->prefetched) {
++            pos->prefetched = false;
++            totals.prefetch_unused_resident--;
++            if (late) {
++                totals.prefetch_late_hits++;
++                totals.prefetch_late_bytes += useful;
++            } else {
++                totals.prefetch_ready_hits++;
++                totals.prefetch_ready_bytes += useful;
++            }
++        }
++        return true;
++    }
++
++    void store(key block, const uint8_t * bytes, size_t valid, bool prefetched) {
++        if (index.find(block) != index.end()) {
++            return;
++        }
++        if (lru.size() == capacity/block_size) {
++            const auto victim = std::prev(lru.end());
++            auto node = index.extract(victim->block);
++            if (victim->prefetched) {
++                totals.prefetch_unused_resident--;
++                totals.prefetch_unused_evicted++;
++            }
++            victim->block = block;
++            victim->prefetched = prefetched;
++            node.key() = block;
++            index.insert(std::move(node));
++            lru.splice(lru.begin(), lru, victim);
++        } else {
++            lru.push_front({ block, std::unique_ptr<uint8_t[]>(new uint8_t[block_size]), prefetched });
++            index.emplace(block, lru.begin());
++        }
++        std::memcpy(lru.front().bytes.get(), bytes, valid);
++        totals.prefetch_unused_resident += prefetched;
++    }
++
++    void clear_pending() {
++        totals.prefetch_canceled += pending_size - pending_next;
++        pending_next = pending_size = 0;
++    }
++
++    mutable std::mutex mutex;
++    std::condition_variable cv;
++    std::list<entry> lru;
++    std::unordered_map<key, std::list<entry>::iterator, hash> index;
++    counters totals;
++    std::array<request, prefetch_depth> pending;
++    size_t pending_next = 0;
++    size_t pending_size = 0;
++    std::optional<key> active;
++    bool stop = false;
++    std::thread prefetcher;
++};

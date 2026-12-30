@@ -1,5 +1,10 @@
 /build/
 /models/
 /experiments/
-/logs/
 /results/
+__pycache__/
+*.py[cod]
+*.gguf
+*.tar
+*.tar.sha256
+*.log

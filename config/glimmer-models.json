@@ -1,0 +1,16 @@
+{
+  "repository": "unsloth/Muse-Glimmer-1.5-30B-GGUF",
+  "revision": "3fd47b689ebdc2e160b537717cae869a85e1811a",
+  "models": {
+    "bf16": {
+      "filename": "Muse-Glimmer-1.5-30B-BF16.gguf",
+      "bytes": 55725521120,
+      "sha256": "f370c4c7b51cf69b9e53070555a724067efb1e11ac64b324cc17e802dd953e87"
+    },
+    "dflash2": {
+      "filename": "dflash/dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf",
+      "bytes": 2959526912,
+      "sha256": "39f9f578c3a57b6280387c65c9f7092ec25d9c72239a3656506bd666c2d2e164"
+    }
+  }
+}

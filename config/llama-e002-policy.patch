@@ -1,0 +1,687 @@
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index d24aa1a..92e2072 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -17,6 +17,7 @@
+ #include <algorithm>
+ #include <cinttypes>
+ #include <cmath>
++#include <cstdlib>
+ #include <cstring>
+ #include <limits>
+ #include <stdexcept>
+@@ -585,6 +586,13 @@ llama_context::llama_context(
+         }
+     }
+ 
++    if (hparams.vocab_only || cparams.moe_cache_size == 0) {
++        const char * policy = std::getenv("VOLTAMAX_E002_POLICY");
++        if (std::getenv("VOLTAMAX_E002_HOT") != nullptr || (policy != nullptr && std::strcmp(policy, "crf") != 0)) {
++            throw std::runtime_error("VOLTAMAX_E002_POLICY alternatives and VOLTAMAX_E002_HOT require an enabled MoE cache");
++        }
++    }
++
+     // init the memory module
+     if (!hparams.vocab_only) {
+         params_mem = {
+@@ -1155,6 +1163,11 @@ void llama_context::sched_reserve() {
+         moe_cache->borrow(backend, have > need + margin ? have - need - margin : 0, model.no_alloc());
+     }
+ 
++    if (sched_created && !model.no_alloc() && std::getenv("VOLTAMAX_E002_HOT") != nullptr &&
++            (sched_child || !memory || cparams.ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT || cparams.training)) {
++        throw std::runtime_error("VOLTAMAX_E002_HOT requires a main inference context with MoE cache warmup");
++    }
++
+     // fill the MoE cache after borrowing, before the first graph; no_alloc probes skip it
+     if (sched_created && !sched_child && moe_cache && memory &&
+             cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && !cparams.training && !model.no_alloc()) {
+diff --git a/src/llama-moe-cache-e002.h b/src/llama-moe-cache-e002.h
+new file mode 100644
+index 0000000..1256cb1
+--- /dev/null
++++ b/src/llama-moe-cache-e002.h
+@@ -0,0 +1,321 @@
++#pragma once
++
++#include <algorithm>
++#include <cassert>
++#include <charconv>
++#include <cstdint>
++#include <cstdlib>
++#include <cstring>
++#include <filesystem>
++#include <fstream>
++#include <set>
++#include <stdexcept>
++#include <string>
++#include <string_view>
++#include <tuple>
++#include <utility>
++#include <vector>
++
++namespace voltamax_e002 {
++
++enum class policy { crf, lru, lfu, layer };
++
++inline policy read_policy(const char * value) {
++    if (value == nullptr || std::strcmp(value, "crf") == 0) {
++        return policy::crf;
++    }
++    if (std::strcmp(value, "lru") == 0) {
++        return policy::lru;
++    }
++    if (std::strcmp(value, "lfu") == 0) {
++        return policy::lfu;
++    }
++    if (std::strcmp(value, "layer") == 0) {
++        return policy::layer;
++    }
++    throw std::runtime_error("VOLTAMAX_E002_POLICY must be crf, lru, lfu or layer");
++}
++
++inline void require_host(policy selected, bool hot, const char * in_graph, const char * warmup, float cpu_share) {
++    if (selected == policy::crf && !hot) {
++        return;
++    }
++    if (in_graph == nullptr || std::strcmp(in_graph, "0") != 0) {
++        throw std::runtime_error("VOLTAMAX_E002_POLICY alternatives and VOLTAMAX_E002_HOT require LLAMA_MOE_CACHE_IN_GRAPH=0");
++    }
++    if (cpu_share != 0.0f) {
++        throw std::runtime_error("VOLTAMAX_E002_POLICY alternatives and VOLTAMAX_E002_HOT require zero MoE cache CPU share");
++    }
++    if (hot && warmup != nullptr && *warmup != '\0' && std::atoi(warmup) == 0) {
++        throw std::runtime_error("VOLTAMAX_E002_HOT requires MoE cache warmup");
++    }
++}
++
++class replacement {
++    struct entry {
++        uint64_t uses;
++        uint64_t time;
++        int32_t slot;
++
++        bool operator<(const entry & other) const {
++            return std::tie(uses, time, slot) < std::tie(other.uses, other.time, other.slot);
++        }
++    };
++
++    using queue = std::set<entry>;
++    policy selected = policy::crf;
++    int32_t n_expert = 0;
++    int32_t quota = 0;
++    uint64_t time = 0;
++    std::vector<queue> queues;
++    std::vector<queue::iterator> positions;
++    std::vector<uint64_t> frequency;
++    std::vector<uint64_t> recent;
++    std::vector<int32_t> distinct;
++
++    queue & for_layer(int32_t il) {
++        return queues[selected == policy::layer ? il : 0];
++    }
++
++    void assign(int32_t il, int32_t expert, int32_t slot, int32_t old_key, uint64_t when) {
++        const entry value = { frequency.empty() ? 0 : frequency[il * n_expert + expert], when, slot };
++        queue & target = for_layer(il);
++        if (old_key < 0) {
++            positions[slot] = target.insert(value).first;
++        } else {
++            auto node = for_layer(old_key / n_expert).extract(positions[slot]);
++            node.value() = value;
++            positions[slot] = target.insert(std::move(node)).position;
++        }
++    }
++
++    int32_t victim(int32_t il, uint64_t start, const std::vector<int32_t> & keys) const {
++        const entry * oldest = nullptr;
++        const entry * over_quota = nullptr;
++        for (const queue & q : queues) {
++            for (const entry & item : q) {
++                const int32_t key = keys[item.slot];
++                if (key / n_expert == il && recent[key % n_expert] > start) {
++                    continue;
++                }
++                if (oldest == nullptr || item < *oldest) {
++                    oldest = &item;
++                }
++                if (selected == policy::layer && q.size() > (size_t) quota && (over_quota == nullptr || item < *over_quota)) {
++                    over_quota = &item;
++                }
++                break;
++            }
++        }
++        const entry * chosen = over_quota != nullptr ? over_quota : oldest;
++        assert(chosen != nullptr);
++        return chosen->slot;
++    }
++
++public:
++    bool active() const { return selected != policy::crf; }
++
++    void init(policy kind, int32_t n_layer, int32_t n_expert, int32_t n_slots, size_t group_layers) {
++        selected = kind;
++        this->n_expert = n_expert;
++        recent.resize(n_expert);
++        queues.resize(kind == policy::layer ? n_layer : 1);
++        if (kind == policy::lfu) {
++            frequency.resize((size_t) n_layer * n_expert);
++        }
++        set_layer_count(n_slots, group_layers);
++    }
++
++    void set_layer_count(int32_t n_slots, size_t group_layers) {
++        if (selected == policy::layer) {
++            quota = n_slots / (int32_t) group_layers;
++        }
++    }
++
++    void reset_slots(int32_t n_slots) {
++        for (queue & q : queues) {
++            q.clear();
++        }
++        positions.resize(n_slots);
++    }
++
++    void seed(int32_t il, int32_t expert, int32_t slot) {
++        assign(il, expert, slot, -1, ++time);
++    }
++
++    template <typename Fill>
++    bool plan(int32_t il, const int32_t * ids, size_t n_ids, const std::vector<int32_t *> & slot_map,
++            std::vector<int32_t> & keys, int32_t & n_filled, std::vector<Fill> & fills, size_t & hits) {
++        const uint64_t start = time;
++        const int32_t capacity = (int32_t) keys.size();
++        distinct.clear();
++        for (size_t i = 0; i < n_ids; ++i) {
++            const int32_t e = ids[i];
++            assert(e >= 0 && e < n_expert);
++            if (recent[e] <= start) {
++                distinct.push_back(e);
++            }
++            recent[e] = ++time;
++        }
++        if (distinct.size() > (size_t) capacity) {
++            return false;
++        }
++        if (!frequency.empty()) {
++            uint64_t * uses = frequency.data() + il * n_expert;
++            for (size_t i = 0; i < n_ids; ++i) {
++                ++uses[ids[i]];
++            }
++        }
++        int32_t * slots = slot_map[il];
++        for (int32_t e : distinct) {
++            if (slots[e] < capacity) {
++                assign(il, e, slots[e], il * n_expert + e, recent[e]);
++                ++hits;
++            } else {
++                fills.push_back({ e, -1 });
++            }
++        }
++        std::sort(fills.begin(), fills.end(), [](const Fill & a, const Fill & b) {
++            return a.expert < b.expert;
++        });
++        for (Fill & fill : fills) {
++            const int32_t slot = n_filled < capacity ? n_filled++ : victim(il, start, keys);
++            const int32_t old_key = keys[slot];
++            if (old_key >= 0) {
++                slot_map[old_key / n_expert][old_key % n_expert] = capacity;
++            }
++            assign(il, fill.expert, slot, old_key, recent[fill.expert]);
++            keys[slot] = il * n_expert + fill.expert;
++            slots[fill.expert] = fill.slot = slot;
++        }
++        return true;
++    }
++};
++
++using ranks = std::vector<std::vector<int32_t>>;
++
++inline constexpr std::string_view spaces = " \t\r\f\v";
++
++inline bool take_uint(std::string_view & fields, uint32_t & value) {
++    const auto first = fields.find_first_not_of(spaces);
++    if (first == std::string_view::npos) {
++        return false;
++    }
++    fields.remove_prefix(first);
++    const char * end = fields.data() + fields.size();
++    const auto parsed = std::from_chars(fields.data(), end, value);
++    if (parsed.ec != std::errc{} || (parsed.ptr != end && spaces.find(*parsed.ptr) == std::string_view::npos)) {
++        return false;
++    }
++    fields.remove_prefix(parsed.ptr - fields.data());
++    return true;
++}
++
++inline ranks parse_hot(std::istream & input, uint32_t n_layer, uint32_t n_expert) {
++    std::string line;
++    if (!std::getline(input, line)) {
++        throw std::runtime_error("missing header");
++    }
++    uint32_t layers, experts;
++    std::string_view header(line);
++    if (!take_uint(header, layers) || !take_uint(header, experts) || layers != n_layer || experts != n_expert ||
++            header.find_first_not_of(spaces) != std::string_view::npos) {
++        throw std::runtime_error("header must match the model's layer and expert counts");
++    }
++    ranks hot(n_layer);
++    std::vector<uint8_t> has_row(n_layer);
++    std::vector<uint8_t> seen(n_expert);
++    size_t total = 0;
++    for (uint32_t i = 0; i < n_layer; ++i) {
++        if (!std::getline(input, line)) {
++            throw std::runtime_error("missing layer rows");
++        }
++        std::string_view row(line);
++        uint32_t il, count;
++        if (!take_uint(row, il) || !take_uint(row, count) || il >= n_layer || has_row[il] || count > n_expert) {
++            throw std::runtime_error("invalid or duplicate layer or expert count on line " + std::to_string(i + 2));
++        }
++        has_row[il] = 1;
++        hot[il].reserve(count);
++        std::fill(seen.begin(), seen.end(), 0);
++        for (uint32_t j = 0; j < count; ++j) {
++            uint32_t id;
++            if (!take_uint(row, id) || id >= n_expert || seen[id]) {
++                throw std::runtime_error("invalid or duplicate expert ID on line " + std::to_string(i + 2));
++            }
++            seen[id] = 1;
++            hot[il].push_back((int32_t) id);
++        }
++        if (row.find_first_not_of(spaces) != std::string_view::npos) {
++            throw std::runtime_error("extra fields on line " + std::to_string(i + 2));
++        }
++        total += count;
++    }
++    if ((input >> std::ws).bad() || !input.eof()) {
++        throw std::runtime_error("unexpected data or I/O error after the last layer");
++    }
++    if (total == 0) {
++        throw std::runtime_error("no hot experts listed");
++    }
++    return hot;
++}
++
++inline ranks load_hot(const char * path, uint32_t n_layer, uint32_t n_expert) {
++    const std::filesystem::path file(path);
++    std::error_code ec;
++    if (!file.is_absolute() || !std::filesystem::is_regular_file(file, ec)) {
++        throw std::runtime_error(std::string("VOLTAMAX_E002_HOT must be an absolute regular file: ") + path);
++    }
++    std::ifstream input(file);
++    if (!input) {
++        throw std::runtime_error(std::string("cannot open VOLTAMAX_E002_HOT: ") + path);
++    }
++    try {
++        return parse_hot(input, n_layer, n_expert);
++    } catch (const std::runtime_error & e) {
++        throw std::runtime_error(std::string("VOLTAMAX_E002_HOT (") + path + "): " + e.what());
++    }
++}
++
++struct hot_plan {
++    ranks by_layer;
++    int32_t ranked = 0;
++};
++
++inline hot_plan plan_hot(const ranks & hot, const std::vector<int32_t> & layers, int32_t n_expert, int32_t slots, bool fill_cold) {
++    hot_plan plan { ranks(layers.size()), 0 };
++    for (size_t rank = 0; plan.ranked < slots; ++rank) {
++        const int32_t before = plan.ranked;
++        for (size_t i = 0; i < layers.size() && plan.ranked < slots; ++i) {
++            const auto & row = hot[layers[i]];
++            if (rank < row.size()) {
++                plan.by_layer[i].push_back(row[rank]);
++                ++plan.ranked;
++            }
++        }
++        if (plan.ranked == before) {
++            break;
++        }
++    }
++    int32_t remaining = fill_cold ? slots - plan.ranked : 0;
++    for (auto & row : plan.by_layer) {
++        std::sort(row.begin(), row.end());
++        if (remaining > 0) {
++            const auto end = row.size();
++            size_t i = 0;
++            for (int32_t e = 0; e < n_expert && remaining > 0; ++e) {
++                if (i < end && row[i] == e) {
++                    ++i;
++                } else {
++                    row.push_back(e);
++                    --remaining;
++                }
++            }
++            std::sort(row.begin(), row.end());
++        }
++    }
++    assert(remaining == 0);
++    return plan;
++}
++
++}
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+index 20d6ce0..fefa715 100644
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -1,4 +1,5 @@
+ #include "llama-moe-cache.h"
++#include "llama-moe-cache-e002.h"
+ 
+ #include "llama-ext.h"
+ #include "llama-graph.h"
+@@ -82,11 +83,17 @@ struct moe_cache_lru {
+     std::vector<int32_t> uniq;  // the distinct selected experts
+     std::vector<int32_t> misses;
+     std::vector<uint64_t> token_zero; // [n_tokens] zero slots used by each token
++    voltamax_e002::replacement replacement;
+ 
+-    void init(int32_t n_layer, int32_t n_expert, int32_t n_slots) {
++    void init(int32_t n_layer, int32_t n_expert, int32_t n_slots, voltamax_e002::policy policy, size_t group_layers) {
+         GGML_ASSERT(n_class == (int) std::log2(1.0f/(1.0f - std::exp2(-1.0f/crf_half_life))) + 1);
+         this->n_expert = n_expert;
+         slot_map.assign(n_layer, nullptr);
++        if (policy != voltamax_e002::policy::crf) {
++            replacement.init(policy, n_layer, n_expert, n_slots, group_layers);
++            reset_slots(n_slots);
++            return;
++        }
+         crf.assign((size_t) n_layer*n_expert, 0.0f);
+         last_use.assign((size_t) n_layer*n_expert, -1);
+         clock.assign(n_layer, 0);
+@@ -100,6 +107,11 @@ struct moe_cache_lru {
+         this->n_slots = n_slots;
+         this->empty   = n_slots;
+         key_of.assign(n_slots, -1);
++        n_filled = 0;
++        if (replacement.active()) {
++            replacement.reset_slots(n_slots);
++            return;
++        }
+         prev.resize(n_slots);
+         next.resize(n_slots);
+         for (int32_t s = 0; s < n_slots; ++s) {
+@@ -113,7 +125,6 @@ struct moe_cache_lru {
+         head[0] = 0;
+         tail[0] = n_slots - 1;
+         list_of.assign(n_slots, 0);
+-        n_filled = 0;
+     }
+ 
+     // move slot s to the most recently used end of list c
+@@ -244,6 +255,19 @@ struct moe_cache_lru {
+         int32_t slot;
+     };
+ 
++    void seed(int32_t il, int32_t expert, int32_t slot) {
++        const int32_t key = make_key(il, expert);
++        if (replacement.active()) {
++            replacement.seed(il, expert, slot);
++        } else {
++            use(il, key);
++            move(slot, class_of(key));
++        }
++        key_of[slot] = key;
++        slot_map[il][expert] = slot;
++        ++n_filled;
++    }
++
+     // give a slot to each expert selected by ids (n_tokens tokens) in layer il
+     // n_cpu(n) of the n misses are left to the CPU and read a zero slot on the device, they are not cached
+     // a zero slot is used at most once per token, a miss that does not get one is cached instead
+@@ -254,6 +278,9 @@ struct moe_cache_lru {
+         fills.clear();
+         cpu.clear();
+         n_hit = 0;
++        if (replacement.active()) {
++            return replacement.plan(il, ids, n_ids, slot_map, key_of, n_filled, fills, n_hit);
++        }
+ 
+         if (++seen_gen == 0) {
+             std::fill(seen.begin(), seen.end(), 0);
+@@ -1048,6 +1075,7 @@ struct llama_moe_cache::impl {
+         size_t host_bytes = 0;
+         int32_t n_slots = 0;
+         moe_cache_lru lru;
++        bool hot_warmed = false;
+         bool host = true; // all of its experts are in host memory, else they are read with ggml_backend_tensor_get
+ 
+         // the state of the cache on the device, for the lookups within the graph (see build_lookup and ggml_internal_cache_assign)
+@@ -1216,10 +1244,16 @@ struct llama_moe_cache::impl {
+     bool borrow_warned = false; // the banks moved between small ubatches
+ 
+     int32_t n_layer_main = 0; // without the nextn layers
++    voltamax_e002::policy e002_policy;
++    voltamax_e002::ranks hot_ranks;
+ 
+     impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share) :
+             n_expert_used(model.hparams.n_expert_used_max()), layers(model.layers.size()), cpu_share(std::clamp(cpu_share, 0.0f, 1.0f)),
+-            n_layer_main((int32_t) model.hparams.n_layer()) {
++            n_layer_main((int32_t) model.hparams.n_layer()), e002_policy(voltamax_e002::read_policy(getenv("VOLTAMAX_E002_POLICY"))) {
++        const char * hot_path = getenv("VOLTAMAX_E002_HOT");
++        const char * env_in_graph = getenv("LLAMA_MOE_CACHE_IN_GRAPH");
++        const bool e002_enabled = e002_policy != voltamax_e002::policy::crf || hot_path != nullptr;
++        voltamax_e002::require_host(e002_policy, hot_path != nullptr, env_in_graph, getenv("LLAMA_MOE_CACHE_WARMUP"), cpu_share);
+         for (size_t i = 0; i < backends.size(); ++i) {
+             const auto dev_type = ggml_backend_dev_type(ggml_backend_get_device(backends[i]));
+             if (dev_type == GGML_BACKEND_DEVICE_TYPE_GPU || dev_type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+@@ -1237,6 +1271,9 @@ struct llama_moe_cache::impl {
+         if (model.hparams.n_expert == 0 || n_expert_used == 0) {
+             throw std::runtime_error("MoE cache requires a MoE model");
+         }
++        if (hot_path != nullptr) {
++            hot_ranks = voltamax_e002::load_hot(hot_path, layers.size(), model.hparams.n_expert);
++        }
+ 
+         // the largest ubatch that no device offloads from the host experts
+         borrow_n_tokens = (uint32_t) max_batch;
+@@ -1320,6 +1357,9 @@ struct llama_moe_cache::impl {
+             }
+         }
+         if (groups.empty()) {
++            if (e002_enabled) {
++                throw std::runtime_error("VOLTAMAX_E002_POLICY alternatives and VOLTAMAX_E002_HOT require cached MoE layers");
++            }
+             LLAMA_LOG_WARN("%s: no layer has all of its experts in CPU memory, MoE cache is disabled\n", __func__);
+             return;
+         }
+@@ -1392,7 +1432,6 @@ struct llama_moe_cache::impl {
+         // small ubatches look up and fill the cache within the graph (see build_lookup), but not with Hadamard-folded experts,
+         // and the trace needs the selected experts on the host
+         // LLAMA_MOE_CACHE_IN_GRAPH=0 keeps the lookup of the host for all ubatches
+-        const char * env_in_graph = getenv("LLAMA_MOE_CACHE_IN_GRAPH");
+         bool in_graph = trace == nullptr && model.hdmd.rot.empty() && (env_in_graph == nullptr || atoi(env_in_graph) != 0);
+ 
+         std::vector<size_t> n_tensors(devices.size(), 0);
+@@ -1413,7 +1452,7 @@ struct llama_moe_cache::impl {
+                 g.n_slots = 0;
+                 continue;
+             }
+-            g.lru.init(model.layers.size(), n_expert, g.n_slots);
++            g.lru.init(model.layers.size(), n_expert, g.n_slots, e002_policy, g.layers.size());
+             size_t n_scales = 0;
+             for (const auto & rows : g.scale_rows) {
+                 n_scales += std::count_if(rows.begin(), rows.end(), [](int64_t r) { return r > 0; });
+@@ -1562,6 +1601,12 @@ struct llama_moe_cache::impl {
+                 layers[il].cpu_map       = layers[pil].cpu_map;
+             }
+         }
++        for (size_t il = 0; il < hot_ranks.size(); ++il) {
++            if (!hot_ranks[il].empty() && (layers[il].ig < 0 || layers[il].phys_il != (int32_t) il ||
++                    groups[layers[il].ig].ref[0]->ne[2] != model.hparams.n_expert)) {
++                throw std::runtime_error("VOLTAMAX_E002_HOT ranks require a cached physical layer with matching expert count: layer " + std::to_string(il));
++            }
++        }
+ 
+         if (!no_alloc) {
+             const auto mappings = model.get_mappings();
+@@ -1667,6 +1712,10 @@ struct llama_moe_cache::impl {
+                 }
+             }
+         }
++        if (e002_enabled && !no_alloc) {
++            LLAMA_LOG_INFO("voltamax_e002: policy=%s lookup=host hot=%s\n",
++                e002_policy == voltamax_e002::policy::crf ? "crf" : getenv("VOLTAMAX_E002_POLICY"), hot_path != nullptr ? "on" : "off");
++        }
+ 
+     }
+ 
+@@ -2711,7 +2760,8 @@ struct llama_moe_cache::impl {
+         }), gs.layers.end());
+         // nothing is cached yet, else an eviction in the source could write the slot map of a moved layer (see plan)
+         GGML_ASSERT(gs.lru.n_filled == 0 && !gs.dev.dev_newer);
+-        gb.lru.init(layers.size(), n_expert, gb.n_slots);
++        gs.lru.replacement.set_layer_count(gs.n_slots, gs.layers.size());
++        gb.lru.init(layers.size(), n_expert, gb.n_slots, e002_policy, gb.layers.size());
+ 
+         const int32_t ib = (int32_t) groups.size();
+         groups.push_back(std::move(gb));
+@@ -2860,6 +2910,9 @@ struct llama_moe_cache::impl {
+             b.data     = first->data;
+             b.buf_size = ggml_backend_buffer_get_size(first->buffer);
+             devices[id].n_fill++;
++            if (!hot_ranks.empty() && !g.hot_warmed) {
++                warmup_hot(b.ig, false);
++            }
+ 
+             const size_t offset = (const char *) first->data - (const char *) ggml_backend_buffer_get_base(first->buffer);
+             LLAMA_LOG_DEBUG("%s: %s: filling the banks of %zu layers at offset %zu\n", __func__, ggml_backend_buft_name(devices[id].buft), g.layers.size(), offset);
+@@ -2871,57 +2924,94 @@ struct llama_moe_cache::impl {
+         }
+     }
+ 
+-    // host-side only, with the upload paths of copy(), recording the LRU directly
++    size_t warmup_range(group & g, int32_t il, int32_t expert, int32_t slot, int32_t count, bool defer_reader) {
++        const layer & l = layers[il];
++        ggml_backend_t backend = devices[g.id].backend;
++        size_t bytes = 0;
++        for (size_t ip = 0; ip < l.experts.size(); ++ip) {
++            const ggml_tensor * w    = l.experts[ip];
++            ggml_tensor       * bank = g.banks[ip];
++            const size_t expert_size = w->nb[2];
++            const size_t src_off = expert * expert_size;
++            const size_t dst_off = slot * expert_size;
++            const size_t size = count * expert_size;
++            if (!g.host) {
++                read_upload(w, src_off, bank, dst_off, size);
++            } else if (reader && !pins.has(w)) {
++                uploads.push_back({ bank, dst_off, (const uint8_t *) w->data + src_off, size });
++                if (!defer_reader) {
++                    reader->upload(backend, uploads);
++                    uploads.clear();
++                }
++            } else {
++                ggml_backend_tensor_set_async(backend, bank, (const uint8_t *) w->data + src_off, dst_off, size);
++            }
++            bytes += size;
++            for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
++                if (ggml_tensor * scale_bank = g.scale_banks[ip][k]) {
++                    const int64_t rows = g.scale_rows[ip][k];
++                    const size_t scale_size = rows * sizeof(float);
++                    ggml_backend_tensor_set_async(backend, scale_bank, l.scales[ip][k].data() + expert * rows,
++                        slot * scale_size, count * scale_size);
++                    bytes += count * scale_size;
++                }
++            }
++        }
++        for (int32_t i = 0; i < count; ++i) {
++            g.lru.seed(il, expert + i, slot + i);
++        }
++        return bytes;
++    }
++
++    size_t warmup_hot(int32_t ig, bool fill_cold) {
++        group & g = groups[ig];
++        const int64_t start = ggml_time_us();
++        const auto plan = voltamax_e002::plan_hot(hot_ranks, g.layers, g.lru.n_expert, g.n_slots, fill_cold);
++        size_t bytes = 0;
++        int32_t slot = 0;
++        for (size_t j = 0; j < g.layers.size(); ++j) {
++            const auto & experts = plan.by_layer[j];
++            for (size_t i = 0; i < experts.size();) {
++                int32_t count = 1;
++                while (i + count < experts.size() && experts[i + count] == experts[i] + count) {
++                    ++count;
++                }
++                bytes += warmup_range(g, g.layers[j], experts[i], slot, count, true);
++                i += count;
++                slot += count;
++            }
++        }
++        ggml_backend_t backend = devices[g.id].backend;
++        if (!uploads.empty()) {
++            reader->upload(backend, uploads);
++            uploads.clear();
++        }
++        if (slot > 0) {
++            ggml_backend_synchronize(backend);
++            g.dev.host_newer = true;
++        }
++        g.hot_warmed = true;
++        LLAMA_LOG_INFO("voltamax_e002: hot warmup group=%d bank=%s ranked=%d populated=%d slots=%d uploaded_bytes=%zu elapsed_ms=%.3f\n",
++            ig, fill_cold ? "permanent" : "borrowed", plan.ranked, slot, g.n_slots, bytes, (ggml_time_us() - start) / 1000.0);
++        return bytes;
++    }
++
+     size_t warmup_group(int32_t ig) {
++        if (!hot_ranks.empty()) {
++            return warmup_hot(ig, true);
++        }
+         group & g = groups[ig];
+-        const int32_t id = g.id;
+-        ggml_backend_t backend = devices[id].backend;
+-        const int32_t n_expert = g.ref[0]->ne[2];
+         size_t group_bytes = 0;
+         int32_t slot = 0;
+         for (int32_t il : g.layers) {
+             if (slot >= g.n_slots) {
+                 break;
+             }
+-            layer & l = layers[il];
+-            const int32_t count = std::min<int32_t>(n_expert, g.n_slots - slot);
+-            for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+-                const ggml_tensor * w    = l.experts[ip];
+-                ggml_tensor       * bank = g.banks[ip];
+-                const size_t expert_size = w->nb[2];
+-                const bool use_reader = reader && !pins.has(w);
+-                if (!g.host) {
+-                    read_upload(w, 0, bank, (size_t) slot*expert_size, (size_t) count*expert_size);
+-                } else if (use_reader) {
+-                    uploads.push_back({ bank, (size_t) slot*expert_size, (const uint8_t *) w->data, (size_t) count*expert_size });
+-                    reader->upload(backend, uploads);
+-                    uploads.clear();
+-                } else {
+-                    ggml_backend_tensor_set_async(backend, bank, w->data, (size_t) slot*expert_size, (size_t) count*expert_size);
+-                }
+-                group_bytes += (size_t) count*expert_size;
+-                for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
+-                    if (ggml_tensor * scale_bank = g.scale_banks[ip][k]) {
+-                        const int64_t rows = g.scale_rows[ip][k];
+-                        const size_t scale_size = rows*sizeof(float);
+-                        ggml_backend_tensor_set_async(backend, scale_bank, l.scales[ip][k].data(), (size_t) slot*scale_size, (size_t) count*scale_size);
+-                        group_bytes += (size_t) count*scale_size;
+-                    }
+-                }
+-            }
+-            // one use per expert: crf = 1, class 0, without advancing the clocks
+-            for (int32_t e = 0; e < count; ++e) {
+-                const int32_t s = slot + e;
+-                const int32_t key = g.lru.make_key(il, e);
+-                g.lru.use(il, key);
+-                g.lru.key_of[s] = key;
+-                g.lru.slot_map[il][e] = s;
+-                g.lru.move(s, g.lru.class_of(key));
+-                g.lru.n_filled++;
+-            }
++            const int32_t count = std::min(g.lru.n_expert, g.n_slots - slot);
++            group_bytes += warmup_range(g, il, 0, slot, count, false);
+             slot += count;
+         }
+-        ggml_backend_synchronize(backend);
++        ggml_backend_synchronize(devices[g.id].backend);
+         g.dev.host_newer = true;
+         return group_bytes;
+     }

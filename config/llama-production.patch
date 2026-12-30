@@ -1,0 +1,184 @@
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -22,8 +22,10 @@
+ #include "mtmd-helper.h"
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <chrono>
+ #include <cstddef>
++#include <cstdlib>
+ #include <cmath>
+ #include <cinttypes>
+ #include <exception>
+@@ -8241,9 +8243,32 @@
+     };
+ }
+ 
++// Four admitted chat requests leave HTTP workers available for operational probes.
++struct voltamax_chat_permit {
++    static inline std::atomic<int> active{0};
++    bool held = false;
++
++    bool acquire() {
++        int current = active.load();
++        while (current < 4) {
++            if (active.compare_exchange_weak(current, current + 1)) {
++                return held = true;
++            }
++        }
++        return false;
++    }
++
++    ~voltamax_chat_permit() {
++        if (held) {
++            --active;
++        }
++    }
++};
++
+ // generator-like API for HTTP response generation
+ // may have bypass_sleep = true if the task does not use ctx_server
+ struct server_res_generator : server_res_spipe {
++    voltamax_chat_permit voltamax_permit;
+     server_response_reader rd;
+     server_res_generator(server_queue & queue_tasks, server_response & queue_results, int sleep_idle_seconds, bool bypass_sleep = false)
+             : rd(queue_tasks, queue_results, HTTP_POLLING_SECONDS) {
+@@ -8271,6 +8296,47 @@
+ // server_routes
+ //
+ 
++static const bool voltamax_production = std::getenv("VOLTAMAX_PRODUCTION") != nullptr;
++static constexpr int voltamax_context_reserve = 256;
++static constexpr int voltamax_output_limit = 4096;
++
++// Keep native-only extension fields out of this profile. Both template inspection
++// and generation must render the same constrained chat request.
++static void voltamax_chat_policy(json & body) {
++    static const std::set<std::string> fields = {
++        "model", "messages", "stream", "stream_options", "tools", "tool_choice", "parallel_tool_calls",
++        "response_format", "max_tokens", "max_completion_tokens", "n", "reasoning_effort", "stop",
++        "temperature", "top_p", "top_k", "min_p", "seed", "frequency_penalty", "presence_penalty",
++        "logit_bias", "user", "cache_prompt", "ignore_eos",
++    };
++    if (!body.is_object()) {
++        throw std::invalid_argument("Expected one chat request object");
++    }
++    for (const auto & field : body.items()) {
++        if (!fields.count(field.key())) {
++            throw std::invalid_argument("Unsupported VoltaMax chat parameter: " + field.key());
++        }
++    }
++    if (body.contains("n") && (!body.at("n").is_number_integer() || body.at("n") != 1)) {
++        throw std::invalid_argument("VoltaMax serves exactly one choice per request");
++    }
++    if (body.contains("reasoning_effort") && body.at("reasoning_effort") != "low") {
++        throw std::invalid_argument("VoltaMax production requires reasoning_effort=low");
++    }
++    if (body.contains("max_tokens") && body.contains("max_completion_tokens")) {
++        throw std::invalid_argument("Specify only one of max_tokens and max_completion_tokens");
++    }
++    const auto output = body.contains("max_tokens") ? body.at("max_tokens") :
++        (body.contains("max_completion_tokens") ? body.at("max_completion_tokens") : json(voltamax_output_limit));
++    if (!output.is_number_integer() || output.get<double>() < 1 || output.get<double>() > voltamax_output_limit) {
++        throw std::invalid_argument("VoltaMax requires an integer output budget from 1 to 4096 tokens");
++    }
++    body.erase("max_tokens");
++    body.erase("max_completion_tokens");
++    body["n_predict"] = output;
++    body["reasoning_effort"] = "low";
++}
++
+ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
+             const server_http_req & req,
+             server_task_type type,
+@@ -8288,6 +8354,11 @@
+ 
+     int32_t sse_ping_interval = params.sse_ping_interval;
+ 
++    if (voltamax_production && res_type != TASK_RESPONSE_TYPE_OAI_CHAT) {
++        res->error(format_error_response("VoltaMax production uses /v1/chat/completions", ERROR_TYPE_INVALID_REQUEST));
++        return res;
++    }
++
+     try {
+         std::vector<server_task> tasks;
+ 
+@@ -8335,6 +8406,33 @@
+                     meta->logit_bias_eog,
+                     data);
+ 
++            if (voltamax_production) {
++                const int budget = meta->slot_n_ctx - voltamax_context_reserve;
++                const int prompt_tokens = task.n_tokens();
++                const int output_tokens = task.params.n_predict;
++                if (output_tokens < 1 || output_tokens > voltamax_output_limit || inputs.size() != 1) {
++                    res->error(format_error_response("Invalid VoltaMax completion budget", ERROR_TYPE_INVALID_REQUEST));
++                    return res;
++                }
++                if (prompt_tokens > budget - output_tokens) {
++                    auto error = format_error_response(
++                        "Rendered prompt plus requested output exceeds the VoltaMax context budget",
++                        ERROR_TYPE_EXCEED_CONTEXT_SIZE);
++                    error["n_prompt_tokens"] = prompt_tokens;
++                    error["n_output_tokens"] = output_tokens;
++                    error["n_ctx"] = meta->slot_n_ctx;
++                    error["context_budget"] = budget;
++                    SRV_INF("declined chat: prompt=%d output=%d budget=%d\n", prompt_tokens, output_tokens, budget);
++                    res->error(error);
++                    return res;
++                }
++                if (!res->voltamax_permit.acquire()) {
++                    res->error(format_error_response("VoltaMax chat queue is full; retry later", ERROR_TYPE_UNAVAILABLE));
++                    return res;
++                }
++                SRV_INF("admitted chat: prompt=%d output=%d budget=%d\n", prompt_tokens, output_tokens, budget);
++            }
++
+             task.params.message_spans = task.tokens.find_message_spans(delimiters);
+ 
+             task.id_slot = json_value(data, "id_slot", -1);
+@@ -9040,6 +9138,9 @@
+         auto res = create_response();
+         std::vector<raw_buffer> files;
+         json body = json::parse(req.body);
++        if (voltamax_production) {
++            voltamax_chat_policy(body);
++        }
+         json body_parsed = oaicompat_chat_params_parse(
+             body,
+             meta->chat_params,
+@@ -9170,6 +9271,9 @@
+         auto res = create_response();
+         std::vector<raw_buffer> files; // dummy, unused
+         json body = json::parse(req.body);
++        if (voltamax_production) {
++            voltamax_chat_policy(body);
++        }
+         json data = oaicompat_chat_params_parse(
+             body,
+             meta->chat_params,
+--- a/tools/server/server-queue.cpp
++++ b/tools/server/server-queue.cpp
+@@ -461,6 +461,9 @@
+ }
+ 
+ server_task_result_ptr server_response::recv_with_timeout(const std::unordered_set<int> & id_tasks, int timeout) {
++    // Other slots and operational scrapes also notify this condition variable.
++    // They must not reset the deadline for checking whether this client left.
++    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(timeout);
+     while (true) {
+         std::unique_lock<std::mutex> lock(mutex_results);
+ 
+@@ -472,7 +475,10 @@
+             }
+         }
+ 
+-        std::cv_status cr_res = condition_results.wait_for(lock, std::chrono::seconds(timeout));
++        if (std::chrono::steady_clock::now() >= deadline) {
++            return nullptr;
++        }
++        std::cv_status cr_res = condition_results.wait_until(lock, deadline);
+         if (!running) {
+             RES_DBG("%s : queue result stop\n", __func__);
+             std::terminate(); // we cannot return here since the caller is HTTP code
